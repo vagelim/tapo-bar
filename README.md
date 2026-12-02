@@ -4,6 +4,8 @@ A native macOS menu-bar app for controlling a TP-Link Tapo light bulb over your 
 
 Although the L535E supports Matter, this app uses Tapo’s local protocol, not Matter. No separate smart-home hub or re-pairing is required, and an existing Tapo or Google Home setup can stay in place.
 
+<img src="assets/screenshot.png" alt="Tapo Bar showing brightness, white temperature, color controls, and saved presets" width="342">
+
 ## Features
 
 - Power toggle and brightness control.
