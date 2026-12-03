@@ -219,9 +219,10 @@ final class BulbStore: ObservableObject {
         saturation = Double(bulb.saturation ?? 100)
     }
 
-    func request(_ action: String, values: [String: Any] = [:], host: String? = nil, candidate: Credentials? = nil) async {
-        guard !busy else { return }
-        guard let credentials = candidate ?? credentials else { settings = true; return }
+    @discardableResult
+    func request(_ action: String, values: [String: Any] = [:], host: String? = nil, candidate: Credentials? = nil) async -> Bool {
+        guard !busy else { return false }
+        guard let credentials = candidate ?? credentials else { settings = true; return false }
         busy = true
         error = nil
         defer { busy = false }
@@ -250,8 +251,25 @@ final class BulbStore: ObservableObject {
                 devices.append(updated)
             }
             syncControls()
+            return true
         } catch {
             self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    func automationState(host: String) async throws -> Bulb {
+        while busy { try await Task.sleep(nanoseconds: 100_000_000) }
+        guard await request("state", host: host), let bulb = devices.first(where: { $0.host == host }) else {
+            throw AppFailure(message: error ?? "Bulb control is busy or unavailable. Retry when connected.")
+        }
+        return bulb
+    }
+
+    func automationApply(_ preset: LightPreset, host: String) async throws {
+        while busy { try await Task.sleep(nanoseconds: 100_000_000) }
+        guard await request("preset", values: preset.values, host: host) else {
+            throw AppFailure(message: error ?? "Bulb control is busy or unavailable. Retry when connected.")
         }
     }
 }
@@ -290,8 +308,10 @@ struct LightPreset: Codable, Identifiable {
 
 struct MenuView: View {
     @ObservedObject var store: BulbStore
+    @ObservedObject var automation: CalendarAutomation
 
     var body: some View {
+        ScrollView {
         VStack(spacing: 16) {
             HStack {
                 Image(systemName: "lightbulb.fill").foregroundStyle(.yellow)
@@ -315,6 +335,8 @@ struct MenuView: View {
                 Button("Connection settings") { store.settings = true }
             }
             Divider()
+            CalendarAutomationView(automation: automation, store: store)
+            Divider()
             HStack {
                 Text(store.busy ? "Connecting locally…" : "Local Wi-Fi control").font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -322,7 +344,8 @@ struct MenuView: View {
             }
         }
         .padding(20)
-        .frame(width: 350)
+        }
+        .frame(width: 380, height: 740)
         .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
@@ -350,6 +373,7 @@ struct MenuView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Button("Forget saved credentials", role: .destructive) { store.forget() }
                 .buttonStyle(.borderless)
+                .disabled(automation.enabled || automation.hasPendingRestoration || automation.working)
         }
         .textFieldStyle(.roundedBorder)
         .disabled(store.busy)
@@ -361,6 +385,7 @@ struct MenuView: View {
                 Picker("Bulb", selection: Binding(get: { store.selectedHost }, set: { store.select($0) })) {
                     ForEach(store.devices) { device in Text(device.alias).tag(device.host) }
                 }
+                .disabled(automation.hasPendingRestoration || automation.working)
             }
             HStack {
                 VStack(alignment: .leading) {
@@ -427,6 +452,7 @@ struct MenuView: View {
                                     }
                                     .buttonStyle(.borderless)
                                     .help("Delete preset")
+                                    .disabled(automation.protectsPreset(preset.id))
                                 }
                             }
                         }
@@ -461,6 +487,8 @@ struct MenuView: View {
 @MainActor
 final class StatusBarController: NSObject, NSApplicationDelegate {
     private let store = BulbStore()
+    private lazy var automation = CalendarAutomation(store: store)
+    private var terminating = false
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var observation: AnyCancellable?
@@ -474,11 +502,23 @@ final class StatusBarController: NSObject, NSApplicationDelegate {
             button.toolTip = "Tapo Bar — click for controls, right-click for presets"
         }
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: MenuView(store: store))
+        popover.contentViewController = NSHostingController(rootView: MenuView(store: store, automation: automation))
+        automation.start()
         observation = store.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.updateIcon() }
         }
         updateIcon()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        Task {
+            while store.busy { try? await Task.sleep(nanoseconds: 100_000_000) }
+            await automation.shutdown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private func updateIcon() {
